@@ -1,18 +1,56 @@
-import { basename } from "node:path";
+import { basename, sep } from "node:path";
 import * as vscode from "vscode";
-import { IndexedLineFile } from "./lineFile";
+import { IndexedLineFile, type IndexProgress } from "./lineFile";
 import { viewerHtml } from "./viewerHtml";
-
-type ClientMessage =
-  | { type: "ready" }
-  | { type: "move"; delta: number }
-  | { type: "goto"; line: number };
+import type { ClientMessage, HostMessage } from "./viewerProtocol";
 
 export function activate(context: vscode.ExtensionContext): void {
   const nativePreview = new NativePreviewProvider();
+  const panels = new Map<string, ViewerPanel>();
+
+  async function openViewer(
+    uri: vscode.Uri,
+    line = 1,
+    column = vscode.ViewColumn.Active,
+    document?: vscode.TextDocument,
+  ): Promise<void> {
+    if (uri.scheme !== "file") {
+      void vscode.window.showErrorMessage("JSONLine Viewer currently supports local and remote filesystem paths only.");
+      return;
+    }
+    const key = uri.toString();
+    document ??= vscode.workspace.textDocuments.find(candidate => candidate.uri.toString() === key);
+    const existing = panels.get(key);
+    if (existing) {
+      await existing.reveal(column, line, document);
+      return;
+    }
+    const viewer = new ViewerPanel(uri, column, line, document, () => panels.delete(key));
+    panels.set(key, viewer);
+    await viewer.goToLine(line);
+  }
+
+  function syncDocument(document: vscode.TextDocument, line?: number): void {
+    panels.get(document.uri.toString())?.syncDocument(document, line);
+    nativePreview.syncDocument(document, line);
+  }
+
   context.subscriptions.push(
     nativePreview,
     vscode.workspace.registerTextDocumentContentProvider(NativePreviewProvider.scheme, nativePreview),
+    vscode.window.onDidChangeTextEditorSelection(({ textEditor, selections }) => {
+      syncDocument(textEditor.document, selections[0].active.line + 1);
+    }),
+    vscode.workspace.onDidChangeTextDocument(({ document }) => syncDocument(document)),
+    vscode.workspace.onDidSaveTextDocument(document => {
+      panels.get(document.uri.toString())?.savedDocument(document);
+      nativePreview.invalidateIndex(document.uri);
+    }),
+    vscode.workspace.onDidCloseTextDocument(document => {
+      panels.get(document.uri.toString())?.source.closeDocument(document);
+      nativePreview.closeDocument(document);
+    }),
+    { dispose: () => { for (const panel of panels.values()) panel.dispose(); } },
     vscode.commands.registerCommand("largeJsonlViewer.open", async (resource?: vscode.Uri) => {
       const uri = resource ?? (await vscode.window.showOpenDialog({
         canSelectMany: false,
@@ -20,11 +58,7 @@ export function activate(context: vscode.ExtensionContext): void {
         title: "Open a JSONL or NDJSON file",
       }))?.[0];
       if (!uri) return;
-      if (uri.scheme !== "file") {
-        void vscode.window.showErrorMessage("JSONLine Viewer currently supports local and remote filesystem paths only.");
-        return;
-      }
-      await ViewerPanel.create(uri);
+      await openViewer(uri);
     }),
     vscode.commands.registerCommand("largeJsonlViewer.preview", async (resource?: vscode.Uri) => {
       const editor = vscode.window.activeTextEditor;
@@ -33,12 +67,8 @@ export function activate(context: vscode.ExtensionContext): void {
         void vscode.window.showErrorMessage("Open a .jsonl or .ndjson file before starting JSONLine Preview.");
         return;
       }
-      if (uri.scheme !== "file") {
-        void vscode.window.showErrorMessage("JSONLine Viewer currently supports local and remote filesystem paths only.");
-        return;
-      }
       const sourceEditor = editor?.document.uri.toString() === uri.toString() ? editor : undefined;
-      await ViewerPanel.create(
+      await openViewer(
         uri,
         sourceEditor ? sourceEditor.selection.active.line + 1 : 1,
         vscode.ViewColumn.Beside,
@@ -62,20 +92,63 @@ function isJsonLinesFile(uri: vscode.Uri): boolean {
 }
 
 interface NativePreviewSession {
-  readonly source: vscode.Uri;
+  readonly source: PreviewSource;
   readonly preview: vscode.Uri;
-  indexed?: IndexedLineFile;
-  sourceDocument?: vscode.TextDocument;
   lineCount: number;
   line: number;
   content: string;
-  version: number;
+  request: number;
 }
 
 function documentJsonlLineCount(document: vscode.TextDocument): number {
-  return document.lineCount > 1 && document.lineAt(document.lineCount - 1).text === ""
+  return document.lineAt(document.lineCount - 1).text === ""
     ? document.lineCount - 1
     : document.lineCount;
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function formatJsonRow(raw: string): string {
+  try {
+    return JSON.stringify(JSON.parse(raw), null, 2) + "\n";
+  } catch {
+    // Keeping the original row lets VS Code's JSON diagnostics point at the parse problem.
+    return raw + "\n";
+  }
+}
+
+/** Reads unsaved edits from the source editor and falls back to disk when it closes. */
+class PreviewSource {
+  private pendingIndex?: Promise<IndexedLineFile>;
+
+  constructor(readonly uri: vscode.Uri, public document?: vscode.TextDocument) {}
+
+  invalidateIndex(): void {
+    this.pendingIndex = undefined;
+  }
+
+  closeDocument(document: vscode.TextDocument): void {
+    if (this.document === document) this.document = undefined;
+  }
+
+  async index(onProgress?: (progress: IndexProgress) => void): Promise<IndexedLineFile> {
+    if (!this.pendingIndex) {
+      const started = IndexedLineFile.open(this.uri.fsPath, onProgress && (progress => {
+        if (this.pendingIndex === started) onProgress(progress);
+      }));
+      this.pendingIndex = started;
+    }
+    const pending = this.pendingIndex;
+    try {
+      const indexed = await pending;
+      return this.pendingIndex === pending ? indexed : this.index(onProgress);
+    } catch (error) {
+      if (this.pendingIndex === pending) this.invalidateIndex();
+      throw error;
+    }
+  }
 }
 
 /** Presents one JSONL record as a native, read-only VS Code JSON document. */
@@ -96,44 +169,34 @@ class NativePreviewProvider implements vscode.TextDocumentContentProvider, vscod
       this.changed,
       this.status,
       vscode.window.onDidChangeActiveTextEditor(() => this.refreshStatus()),
-      vscode.window.onDidChangeTextEditorSelection((event) => {
-        const session = this.sessions.get(event.textEditor.document.uri.toString());
-        if (!session) return;
-        session.sourceDocument = event.textEditor.document;
-        session.lineCount = documentJsonlLineCount(event.textEditor.document);
-        const line = event.selections[0].active.line + 1;
-        void this.update(session, line, event.textEditor.document.lineAt(line - 1).text);
-      }),
-      vscode.workspace.onDidChangeTextDocument((event) => {
-        const session = this.sessions.get(event.document.uri.toString());
-        if (!session) return;
-        session.sourceDocument = event.document;
-        session.lineCount = documentJsonlLineCount(event.document);
-        const line = Math.max(1, Math.min(session.line, session.lineCount));
-        void this.update(
-          session,
-          line,
-          session.lineCount > 0 ? event.document.lineAt(line - 1).text : undefined,
-        );
-      }),
-      vscode.workspace.onDidCloseTextDocument((document) => {
-        if (document.uri.scheme !== NativePreviewProvider.scheme) {
-          const sourceSession = this.sessions.get(document.uri.toString());
-          if (sourceSession?.sourceDocument === document) sourceSession.sourceDocument = undefined;
-          return;
-        }
-        const session = this.sessionForPreview(document.uri);
-        if (!session) return;
-        this.sessions.delete(session.source.toString());
-      }),
     ];
+  }
+
+  syncDocument(document: vscode.TextDocument, line?: number): void {
+    const session = this.sessions.get(document.uri.toString());
+    if (!session) return;
+    session.source.document = document;
+    void this.update(session, line ?? session.line);
+  }
+
+  invalidateIndex(uri: vscode.Uri): void {
+    this.sessions.get(uri.toString())?.source.invalidateIndex();
+  }
+
+  closeDocument(document: vscode.TextDocument): void {
+    const session = this.sessionForPreview(document.uri);
+    if (session) {
+      this.sessions.delete(session.source.uri.toString());
+    } else {
+      this.sessions.get(document.uri.toString())?.source.closeDocument(document);
+    }
   }
 
   provideTextDocumentContent(uri: vscode.Uri): string {
     return this.sessionForPreview(uri)?.content ?? "null\n";
   }
 
-  async open(source: vscode.Uri, line: number, sourceDocument?: vscode.TextDocument): Promise<void> {
+  async open(source: vscode.Uri, line: number, sourceDocument: vscode.TextDocument): Promise<void> {
     const sourceKey = source.toString();
     let session = this.sessions.get(sourceKey);
     if (!session) {
@@ -143,27 +206,19 @@ class NativePreviewProvider implements vscode.TextDocumentContentProvider, vscod
         query: Buffer.from(sourceKey).toString("base64url"),
       });
       session = {
-        source,
+        source: new PreviewSource(source, sourceDocument),
         preview,
-        sourceDocument,
-        lineCount: sourceDocument ? documentJsonlLineCount(sourceDocument) : 0,
+        lineCount: 0,
         line: 1,
         content: "null\n",
-        version: 0,
+        request: 0,
       };
       this.sessions.set(sourceKey, session);
-    } else if (sourceDocument) {
-      session.sourceDocument = sourceDocument;
-      session.lineCount = documentJsonlLineCount(sourceDocument);
+    } else {
+      session.source.document = sourceDocument;
     }
 
-    await this.update(
-      session,
-      line,
-      sourceDocument && line <= sourceDocument.lineCount
-        ? sourceDocument.lineAt(line - 1).text
-        : undefined,
-    );
+    await this.update(session, line);
     const document = await vscode.workspace.openTextDocument(session.preview);
     await vscode.window.showTextDocument(document, {
       viewColumn: vscode.ViewColumn.Beside,
@@ -181,7 +236,7 @@ class NativePreviewProvider implements vscode.TextDocumentContentProvider, vscod
 
   async goToLine(): Promise<void> {
     const session = this.activeSession();
-    if (!session) return;
+    if (!session?.lineCount) return;
     const value = await vscode.window.showInputBox({
       prompt: `Go to JSONL row (1-${session.lineCount})`,
       value: String(session.line),
@@ -200,34 +255,27 @@ class NativePreviewProvider implements vscode.TextDocumentContentProvider, vscod
     this.sessions.clear();
   }
 
-  private async update(session: NativePreviewSession, requestedLine: number, raw?: string): Promise<void> {
-    if (!session.sourceDocument && !session.indexed) {
-      session.indexed = await IndexedLineFile.open(session.source.fsPath);
-      session.lineCount = session.indexed.lineCount;
-    }
-    if (session.lineCount === 0) {
-      session.content = "null\n";
-      this.changed.fire(session.preview);
-      return;
-    }
-    const line = raw === undefined
-      ? Math.max(1, Math.min(session.lineCount, Math.trunc(requestedLine)))
-      : Math.max(1, Math.trunc(requestedLine));
-    if (line === session.line && raw === undefined && session.version > 0) return;
-    const version = ++session.version;
-    const source = raw
-      ?? session.sourceDocument?.lineAt(line - 1).text
-      ?? await session.indexed!.readLine(line);
-    if (version !== session.version) return;
-    session.line = line;
+  private async update(session: NativePreviewSession, requestedLine: number): Promise<void> {
+    const request = ++session.request;
+    session.line = requestedLine;
     try {
-      session.content = `${JSON.stringify(JSON.parse(source), null, 2)}\n`;
-    } catch {
-      // Keeping the original row lets VS Code's JSON diagnostics point at the parse problem.
-      session.content = `${source}\n`;
+      const document = session.source.document;
+      const indexed = document ? undefined : await session.source.index();
+      if (request !== session.request) return;
+      const lineCount = document ? documentJsonlLineCount(document) : indexed!.lineCount;
+      const line = Math.max(1, Math.min(lineCount, requestedLine));
+      session.line = line;
+      const raw = lineCount === 0
+        ? "null"
+        : document?.lineAt(line - 1).text ?? await indexed!.readLine(line);
+      if (request !== session.request) return;
+      session.lineCount = lineCount;
+      session.content = formatJsonRow(raw);
+      this.changed.fire(session.preview);
+      this.refreshStatus();
+    } catch (error) {
+      if (request === session.request) void vscode.window.showErrorMessage(errorMessage(error));
     }
-    this.changed.fire(session.preview);
-    this.refreshStatus();
   }
 
   private activeSession(): NativePreviewSession | undefined {
@@ -237,8 +285,9 @@ class NativePreviewProvider implements vscode.TextDocumentContentProvider, vscod
 
   private sessionForPreview(uri: vscode.Uri): NativePreviewSession | undefined {
     if (uri.scheme !== NativePreviewProvider.scheme) return undefined;
-    const key = uri.toString();
-    return [...this.sessions.values()].find((session) => session.preview.toString() === key);
+    const sourceKey = Buffer.from(uri.query, "base64url").toString();
+    const session = this.sessions.get(sourceKey);
+    return session?.preview.toString() === uri.toString() ? session : undefined;
   }
 
   private refreshStatus(): void {
@@ -247,123 +296,132 @@ class NativePreviewProvider implements vscode.TextDocumentContentProvider, vscod
       this.status.hide();
       return;
     }
-    this.status.text = `$(json) JSONL ${session.line}/${session.lineCount}`;
+    const line = session.lineCount ? session.line : 0;
+    this.status.text = `$(json) JSONL ${line}/${session.lineCount}`;
     this.status.tooltip = "Current JSONL row — click to go to another row";
     this.status.show();
   }
 }
 
 class ViewerPanel {
-  private static readonly openPanels = new Map<string, ViewerPanel>();
+  readonly source: PreviewSource;
+  private readonly panel: vscode.WebviewPanel;
+  private currentLine: number;
+  private fileSize?: number;
+  private request = 0;
 
-  private indexed?: IndexedLineFile;
-  private readonly disposables: vscode.Disposable[] = [];
-
-  private constructor(
-    private readonly panel: vscode.WebviewPanel,
-    private currentLine: number,
-    private sourceDocument?: vscode.TextDocument,
-  ) {}
-
-  static async create(
+  constructor(
     uri: vscode.Uri,
-    initialLine = 1,
-    column: vscode.ViewColumn = vscode.ViewColumn.Active,
-    sourceDocument?: vscode.TextDocument,
-  ): Promise<void> {
-    const key = uri.toString();
-    const existing = ViewerPanel.openPanels.get(key);
-    if (existing) {
-      if (sourceDocument) existing.sourceDocument = sourceDocument;
-      existing.panel.reveal(column);
-      await existing.goToLine(initialLine);
-      return;
-    }
-
-    const panel = vscode.window.createWebviewPanel(
+    column: vscode.ViewColumn,
+    line: number,
+    document: vscode.TextDocument | undefined,
+    onDispose: () => void,
+  ) {
+    this.source = new PreviewSource(uri, document);
+    this.currentLine = line;
+    const fileName = basename(uri.fsPath);
+    this.panel = vscode.window.createWebviewPanel(
       "largeJsonlViewer",
-      `Preview: ${basename(uri.fsPath)}`,
+      "Preview: " + fileName,
       column,
       { enableScripts: true, retainContextWhenHidden: false },
     );
-    const viewer = new ViewerPanel(panel, initialLine, sourceDocument);
-    ViewerPanel.openPanels.set(key, viewer);
-    panel.webview.html = viewerHtml(basename(uri.fsPath));
-    viewer.disposables.push(
-      panel.webview.onDidReceiveMessage((message: ClientMessage) => void viewer.receive(message)),
-      vscode.window.onDidChangeTextEditorSelection((event) => {
-        if (event.textEditor.document.uri.toString() !== key) return;
-        viewer.sourceDocument = event.textEditor.document;
-        void viewer.goToLine(event.selections[0].active.line + 1);
-      }),
-      vscode.workspace.onDidChangeTextDocument((event) => {
-        if (event.document.uri.toString() !== key) return;
-        viewer.sourceDocument = event.document;
-        void viewer.goToLine(viewer.currentLine);
-      }),
-      vscode.workspace.onDidCloseTextDocument((document) => {
-        if (viewer.sourceDocument === document) viewer.sourceDocument = undefined;
-      }),
-      panel.onDidDispose(() => {
-        ViewerPanel.openPanels.delete(key);
-        for (const disposable of viewer.disposables) disposable.dispose();
-      }),
-    );
-
-    try {
-      viewer.indexed = await IndexedLineFile.open(uri.fsPath, ({ bytesRead, totalBytes }) => {
-        void panel.webview.postMessage({ type: "indexProgress", bytesRead, totalBytes });
-      });
-      await viewer.goToLine(viewer.currentLine);
-    } catch (error) {
-      viewer.reportError(error);
-    }
+    const receive = this.panel.webview.onDidReceiveMessage((message: ClientMessage) => void this.receive(message));
+    this.panel.onDidDispose(() => {
+      this.request++;
+      receive.dispose();
+      onDispose();
+    });
+    // Workspace-relative paths use forward slashes, including on Windows.
+    const pathSeparator = sep === "\\" ? /[\\/]/ : "/";
+    const pathParts = vscode.workspace.asRelativePath(uri).split(pathSeparator).filter(Boolean);
+    this.panel.webview.html = viewerHtml(fileName, pathParts.slice(0, -1));
   }
 
-  private get lineCount(): number {
-    return this.sourceDocument ? documentJsonlLineCount(this.sourceDocument) : this.indexed?.lineCount ?? 0;
+  async reveal(column: vscode.ViewColumn, line: number, document?: vscode.TextDocument): Promise<void> {
+    if (document) this.source.document = document;
+    this.panel.reveal(column);
+    await this.goToLine(line);
+  }
+
+  syncDocument(document: vscode.TextDocument, line = this.currentLine): void {
+    this.source.document = document;
+    void this.goToLine(line);
+  }
+
+  savedDocument(document: vscode.TextDocument): void {
+    this.source.invalidateIndex();
+    this.fileSize = undefined;
+    this.syncDocument(document);
+  }
+
+  dispose(): void {
+    this.panel.dispose();
   }
 
   private async receive(message: ClientMessage): Promise<void> {
-    if (message.type === "ready") {
-      if (this.indexed) await this.goToLine(this.currentLine);
-      return;
+    switch (message.type) {
+      case "ready": await this.goToLine(this.currentLine); break;
+      case "openSource": await this.openSource(message.line); break;
+      case "move": await this.goToLine(this.currentLine + message.delta); break;
+      case "goto": await this.goToLine(message.line); break;
     }
-    if (!this.indexed || this.lineCount === 0) return;
-    const target = message.type === "move" ? this.currentLine + message.delta : message.line;
-    await this.goToLine(target);
   }
 
-  private async goToLine(line: number): Promise<void> {
-    this.currentLine = Math.max(1, Math.trunc(line));
-    if (!this.indexed) return;
-    await this.showLine(Math.min(this.lineCount, this.currentLine));
-  }
-
-  private async showLine(line: number): Promise<void> {
-    if (!this.indexed) return;
-    if (line === 0) {
-      void this.panel.webview.postMessage({ type: "empty", lineCount: 0, fileSize: this.indexed.size });
-      return;
-    }
+  private async openSource(line: number): Promise<void> {
+    const uri = this.source.uri;
+    const sourceKey = uri.toString();
+    const existingColumn = vscode.window.tabGroups.all.find(group => group.tabs.some(tab =>
+      tab.input instanceof vscode.TabInputText && tab.input.uri.toString() === sourceKey,
+    ))?.viewColumn;
+    const position = new vscode.Position(line - 1, 0);
+    const options: vscode.TextDocumentShowOptions = {
+      viewColumn: existingColumn ?? vscode.ViewColumn.Beside,
+      selection: new vscode.Range(position, position),
+      preview: false,
+    };
     try {
-      const raw = this.sourceDocument?.lineAt(line - 1).text ?? await this.indexed.readLine(line);
-      this.currentLine = line;
-      void this.panel.webview.postMessage({
-        type: "line",
-        line,
-        lineCount: this.lineCount,
-        fileSize: this.indexed.size,
-        byteLength: Buffer.byteLength(raw),
-        raw,
-      });
+      await vscode.commands.executeCommand("vscode.open", uri, options);
     } catch (error) {
-      this.reportError(error);
+      void vscode.window.showErrorMessage("Unable to open the source file. " + errorMessage(error));
     }
   }
 
-  private reportError(error: unknown): void {
-    const message = error instanceof Error ? error.message : String(error);
-    void this.panel.webview.postMessage({ type: "fatal", message });
+  async goToLine(requestedLine: number): Promise<void> {
+    const request = ++this.request;
+    this.currentLine = Math.max(1, requestedLine);
+    try {
+      const document = this.source.document;
+      const indexed = document ? undefined : await this.source.index(progress => {
+        if (!this.source.document) this.post({ type: "indexProgress", ...progress });
+      });
+      const fileSize = indexed?.size ?? this.fileSize ?? (await vscode.workspace.fs.stat(this.source.uri)).size;
+      if (request !== this.request) return;
+      this.fileSize = fileSize;
+      const lineCount = document ? documentJsonlLineCount(document) : indexed!.lineCount;
+      if (lineCount === 0) {
+        this.post({ type: "empty" });
+        return;
+      }
+      const line = Math.min(lineCount, this.currentLine);
+      this.currentLine = line;
+      const raw = document?.lineAt(line - 1).text ?? await indexed!.readLine(line);
+      if (request === this.request) {
+        this.post({
+          type: "line",
+          line,
+          lineCount,
+          fileSize,
+          byteLength: Buffer.byteLength(raw),
+          raw,
+        });
+      }
+    } catch (error) {
+      if (request === this.request) this.post({ type: "fatal", message: errorMessage(error) });
+    }
+  }
+
+  private post(message: HostMessage): void {
+    void this.panel.webview.postMessage(message);
   }
 }

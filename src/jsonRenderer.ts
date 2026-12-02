@@ -3,12 +3,11 @@ export type ViewMode = "pretty" | "tree" | "raw";
 
 export interface JsonView {
   element: HTMLElement;
-  foldable: boolean;
-  setExpanded(expanded: boolean): void;
+  setExpanded?(expanded: boolean): void;
 }
 
 // Embedded in the webview by viewerHtml; keep runtime dependencies inside this function.
-export function renderJson(mode: ViewMode, value: JsonValue, raw: string): JsonView {
+export function renderJson(mode: ViewMode, value: JsonValue, raw: string, linkHint: string): JsonView {
   const folds: Array<(expanded: boolean) => void> = [];
 
   function element<K extends keyof HTMLElementTagNameMap>(tag: K, text = "", className = ""): HTMLElementTagNameMap[K] {
@@ -18,10 +17,75 @@ export function renderJson(mode: ViewMode, value: JsonValue, raw: string): JsonV
     return node;
   }
 
+  const whitespace: Record<string, string> = { "\\n": "\n", "\\r": "\r", "\\t": "\t" };
+  const escapes = /\\(?:u[0-9a-fA-F]{4}|.)/g;
+
+  function displayString(text: string): string {
+    return mode === "pretty"
+      ? text.replace(escapes, escape => whitespace[escape] ?? escape)
+      : text;
+  }
+
+  function trimEmbeddedUrl(url: string): string {
+    const trimmed = url.replace(/[.,;:!?'’。，；：！？]+$/u, "");
+    let depth = 0;
+    for (const match of trimmed.matchAll(/[()]/g)) {
+      depth += match[0] === "(" ? 1 : -1;
+      if (depth < 0) return trimmed.slice(0, match.index);
+    }
+    return trimmed;
+  }
+
+  function stringToken(source: string, decoded?: string): HTMLSpanElement {
+    if (!/http|\\u/i.test(source)) return element("span", displayString(source), "string");
+    const escaped = source.includes("\\");
+    try {
+      decoded ??= escaped ? JSON.parse(source) as string : source.slice(1, -1);
+    } catch {
+      return element("span", displayString(source), "string"); // Raw can contain malformed strings.
+    }
+
+    // Match decoded URLs and advance through the original spelling as links are rendered.
+    let sourceIndex = 1;
+    let decodedIndex = 0;
+    function sourceOffset(index: number): number {
+      if (!escaped) return index + 1;
+      while (decodedIndex < index) {
+        if (source[sourceIndex] === "\\") sourceIndex += source[sourceIndex + 1] === "u" ? 6 : 2;
+        else sourceIndex++;
+        decodedIndex++;
+      }
+      return sourceIndex;
+    }
+
+    const token = element("span", "", "string");
+    let previousEnd = 0;
+    const urls = /\bhttps?:\/\/(?![/?#])[^\s\u0000-\u001f\u007f<>"`\\]+/gi;
+    for (const match of decoded.matchAll(urls)) {
+      const url = match[0] === decoded ? decoded : trimEmbeddedUrl(match[0]);
+      try {
+        new URL(url);
+      } catch {
+        continue;
+      }
+      const start = sourceOffset(match.index);
+      const end = sourceOffset(match.index + url.length);
+      const link = element("a", displayString(source.slice(start, end)), "json-link");
+      link.href = url;
+      link.draggable = false;
+      const hint = element("span");
+      hint.title = linkHint;
+      hint.append(link);
+      token.append(displayString(source.slice(previousEnd, start)), hint);
+      previousEnd = end;
+    }
+    token.append(displayString(source.slice(previousEnd)));
+    return token;
+  }
+
   function scalar(value: JsonValue): HTMLSpanElement {
-    const className = value === null ? "null" : typeof value;
-    const text = typeof value === "string" ? JSON.stringify(value) : String(value);
-    return element("span", text, className);
+    if (typeof value === "string") return stringToken(JSON.stringify(value), value);
+    return element("span", String(value), value === null ? "null" : typeof value);
   }
 
   function tree(value: JsonValue, name?: string, root = false): HTMLElement {
@@ -87,7 +151,6 @@ export function renderJson(mode: ViewMode, value: JsonValue, raw: string): JsonV
     const pre = element("pre", "", pretty ? "pretty-json" : "raw-json");
     pre.setAttribute("aria-label", pretty ? "Pretty JSON" : "Raw JSON");
     const tokens = /"(?:\\.|[^"\\])*"(?:\s*:)?|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|\b(?:true|false|null)\b|[{}\[\]]/g;
-    const whitespace: Record<string, string> = { "\\n": "\n", "\\r": "\r", "\\t": "\t" };
     const stack: Array<{ parent: HTMLElement; node: HTMLSpanElement }> = [];
     let parent: HTMLElement = pre;
     let pendingKey: HTMLSpanElement | undefined;
@@ -121,10 +184,7 @@ export function renderJson(mode: ViewMode, value: JsonValue, raw: string): JsonV
           parent.append(text);
         } else {
           const className = tokenClass(text);
-          const display = pretty && className === "string"
-            ? text.replace(/\\(?:u[0-9a-fA-F]{4}|.)/g, escape => whitespace[escape] ?? escape)
-            : text;
-          const token = element("span", display, className);
+          const token = className === "string" ? stringToken(text) : element("span", text, className);
           if (pretty && className === "key") pendingKey = token;
           else parent.append(token);
         }
@@ -141,9 +201,9 @@ export function renderJson(mode: ViewMode, value: JsonValue, raw: string): JsonV
     case "pretty": surface.append(highlighted(JSON.stringify(value, null, 2), true)); break;
     case "raw": surface.append(highlighted(raw, false)); break;
   }
+  if (!folds.length) return { element: surface };
   return {
     element: surface,
-    foldable: folds.length > 0,
     setExpanded(expanded) { for (const setExpanded of folds) setExpanded(expanded); },
   };
 }

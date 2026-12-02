@@ -47,13 +47,17 @@ export const viewerStyles = String.raw`
   button:focus-visible, input:focus-visible, summary:focus-visible, [tabindex]:focus-visible { outline: 2px solid var(--viewer-focus); outline-offset: 2px; }
   button:disabled { opacity: .35; cursor: default; }
   [hidden] { display: none !important; }
-  .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .app-shell { display: flex; flex-direction: column; min-height: 100vh; }
   .viewer-header { position: sticky; top: 0; z-index: 5; background: var(--viewer-bg); border-bottom: 1px solid var(--viewer-border); }
   .toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 20px; padding: 12px 20px 4px; }
-  .brand { display: flex; align-items: center; flex: 1; gap: 9px; min-width: 100px; overflow: hidden; }
-  .brand-mark { color: var(--viewer-muted); font: 14px var(--viewer-mono); white-space: nowrap; }
-  .file-name { overflow: hidden; color: var(--viewer-text); font-size: 12px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+  .breadcrumbs { display: flex; align-items: center; flex: 1; min-width: min(160px, 100%); font-size: 12px; white-space: nowrap; }
+  .breadcrumb-folders { display: flex; align-items: center; justify-content: flex-end; flex: 0 1 auto; min-width: 0; overflow: hidden; color: var(--viewer-muted); }
+  .breadcrumb-folder { flex: none; }
+  .breadcrumb-separator { flex: none; width: 5px; height: 5px; margin: 0 9px 0 7px; border-top: 1px solid currentColor; border-right: 1px solid currentColor; transform: rotate(45deg); }
+  .breadcrumb-file { display: flex; align-items: center; flex: none; max-width: 100%; gap: 4px; }
+  .file-icon { flex: none; color: var(--viewer-muted); font: 14px var(--viewer-mono); }
+  .file-name { min-width: 0; overflow: hidden; padding: 3px 4px; border: 1px solid transparent; border-radius: 4px; color: var(--viewer-text); background: transparent; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+  .file-name:hover { color: var(--viewer-accent); background: var(--viewer-hover); }
   .record-navigation { display: flex; align-items: center; gap: 4px; }
   .icon-button, .go-button, .fold-controls button { display: inline-flex; align-items: center; justify-content: center; min-height: 28px; padding: 3px 8px; border: 1px solid transparent; border-radius: 4px; color: var(--viewer-muted); background: transparent; font-size: 12px; }
   .icon-button { width: 28px; padding: 0; }
@@ -82,6 +86,10 @@ export const viewerStyles = String.raw`
   .fold-placeholder::before { content: ' … '; color: var(--viewer-muted); }
   .key { color: var(--viewer-key); }
   .string { color: var(--viewer-string); }
+  /* Bypass the anchor on an ordinary drag so selection can start inside its text. */
+  .json-link { color: inherit; text-decoration: underline; pointer-events: none; }
+  .follow-links .json-link { pointer-events: auto; }
+  .follow-links .json-link:hover, .json-link:focus-visible { color: var(--viewer-accent); cursor: pointer; }
   .number { color: var(--viewer-number); }
   .boolean { color: var(--viewer-boolean); }
   .null { color: var(--viewer-null); }
@@ -121,7 +129,7 @@ export const viewerStyles = String.raw`
   body.vscode-high-contrast .tab.active, body.vscode-high-contrast-light .tab.active { border-bottom: 2px solid var(--viewer-focus); }
   @media (max-width: 480px) {
     .toolbar { padding: 10px 12px 4px; gap: 8px; }
-    .brand { flex-basis: 100%; }
+    .breadcrumbs { flex-basis: 100%; }
     .record-navigation { margin-left: auto; }
     .view-toolbar { padding: 0 12px; gap: 0 8px; }
     .tabs { gap: 12px; }

@@ -3,243 +3,206 @@ import test, { type TestContext } from "node:test";
 import { JSDOM } from "jsdom";
 import { viewerHtml } from "../viewerHtml";
 
-function viewer(t: TestContext, fileName?: string) {
+function viewer(t: TestContext, { fileName, folders, platform }: {
+  fileName?: string; folders?: readonly string[]; platform?: string;
+} = {}) {
   const sent: unknown[] = [];
-  const dom = new JSDOM(viewerHtml(fileName), {
+  const dom = new JSDOM(viewerHtml(fileName, folders), {
     runScripts: "dangerously",
     beforeParse(window) {
+      if (platform) Object.defineProperty(window.navigator, "platform", { value: platform });
       (window as unknown as { acquireVsCodeApi: () => unknown }).acquireVsCodeApi = () => ({
-        postMessage: (message: unknown) => sent.push(JSON.parse(JSON.stringify(message))),
+        postMessage: (message: unknown) => sent.push(structuredClone(message)),
       });
     },
   });
   t.after(() => dom.window.close());
   const { window } = dom;
   const { document } = window;
-  const content = document.getElementById("content")!;
+  const byId = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
+  const content = byId("content");
   const receive = (data: unknown) => window.dispatchEvent(new window.MessageEvent("message", { data }));
   const load = (raw: string, line = 1, lineCount = 2) => receive({
     type: "line", raw, line, lineCount, byteLength: Buffer.byteLength(raw), fileSize: 2048,
   });
-  const click = (mode: string) => (document.querySelector(`[data-mode="${mode}"]`) as HTMLElement).click();
-  return { window, document, content, receive, load, click, sent };
+  const click = (mode: string) => byId("tab-" + mode).click();
+  const key = (element: HTMLElement, key: string) =>
+    element.dispatchEvent(new window.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+  return { window, document, byId, content, receive, load, click, key, sent };
 }
 
-test("opens in Pretty with colored JSON tokens and readable string whitespace", t => {
+test("Pretty and Tree show readable JSON while Raw preserves the original source", t => {
   const view = viewer(t);
-  const value = {
-    'quoted"key': "first\nsecond\tvalue\r\nthird",
-    literal: String.raw`literal\n`,
-    number: -12.5,
-    bool: true,
-    nil: null,
-    nested: [false, 1e21],
-  };
-  view.load(JSON.stringify(value));
-  assert.equal(view.document.querySelector(".tab.active")?.getAttribute("data-mode"), "pretty");
-  assert.equal(view.content.querySelector("pre")?.getAttribute("aria-label"), "Pretty JSON");
-  assert.equal(view.content.querySelector(".key")?.textContent, '"quoted\\"key":');
-  assert.equal(view.content.querySelector(".string")?.textContent, '"first\nsecond\tvalue\r\nthird"');
-  assert.equal(view.content.querySelectorAll(".string")[1].textContent, JSON.stringify(value.literal));
-  assert.deepEqual([...view.content.querySelectorAll(".number")].map(node => node.textContent), ["-12.5", "1e+21"]);
-  assert.deepEqual([...view.content.querySelectorAll(".boolean")].map(node => node.textContent), ["true", "false"]);
-  assert.equal(view.content.querySelector(".null")?.textContent, "null");
-});
+  const raw = String.raw`  { "n":9007199254740993, "n":1.00e+09, "<script>": "first\nsecond\tvalue\r\nthird <img src=x>", "literal":"literal\\n", "bool":false, "links":["https:\/\/example.org\/a%2Fb?q=a%26b\u0026x=1#L18","See http://example.org/wiki/A_(B) today.","command:test","file:///tmp/demo","javascript:void(0)"] }  `;
+  view.load(raw);
+  assert.equal(view.document.querySelector('[aria-selected="true"]')?.id, "tab-pretty");
+  assert.match(view.content.textContent!, /first\nsecond\tvalue\r\nthird <img src=x>/);
+  assert.ok(view.content.textContent?.includes(String.raw`"literal\\n"`));
+  assert.equal(view.content.querySelector(".key")?.textContent, '"n":');
 
-test("handles malformed and empty files, and recovers when the next row is valid", t => {
-  const view = viewer(t);
-  view.click("tree"); // No row yet: retain the indexing message.
-  assert.match(view.content.textContent!, /Building/);
-  view.click("pretty");
-  view.load('{"broken":');
-  assert.match(view.content.querySelector(".error")?.textContent!, /Invalid JSON on line 1/);
-  view.click("raw");
-  assert.equal(view.content.textContent, '{"broken":');
-  view.click("pretty");
-  view.load('null', 2);
-  assert.equal(view.content.textContent, "null");
-  view.receive({ type: "empty" });
-  view.click("tree");
-  view.click("pretty");
-  assert.equal(view.content.textContent, "This file has no lines.");
-});
-
-test("tabs support keyboard navigation and expose the selected panel to assistive technology", t => {
-  const view = viewer(t);
-  view.load('{"nested":{"value":42}}');
-  const tabs = [...view.document.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
-  const selectWithKey = (key: string) => {
-    const selected = view.document.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]')!;
-    selected.dispatchEvent(new view.window.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
-  };
-  const assertSelected = (mode: string) => {
-    const selected = tabs.find(tab => tab.dataset.mode === mode)!;
-    assert.equal(view.document.activeElement, selected);
-    assert.equal(view.content.getAttribute("aria-labelledby"), selected.id);
-    assert.equal(view.document.querySelectorAll('[role="tab"][aria-selected="true"]').length, 1);
-    for (const tab of tabs) assert.equal(tab.tabIndex, tab === selected ? 0 : -1);
-  };
-  selectWithKey("ArrowRight");
-  assertSelected("tree");
-  assert.equal(view.content.querySelector("details")?.open, true);
-  selectWithKey("End");
-  assertSelected("raw");
-  selectWithKey("ArrowRight");
-  assertSelected("pretty");
-  selectWithKey("ArrowLeft");
-  assertSelected("raw");
-  selectWithKey("Home");
-  assertSelected("pretty");
-});
-
-test("navigation validates row bounds and disables controls while no record is available", t => {
-  const view = viewer(t);
-  const input = view.document.getElementById("line") as HTMLInputElement;
-  const go = view.document.getElementById("go") as HTMLButtonElement;
-  const prev = view.document.getElementById("prev") as HTMLButtonElement;
-  const next = view.document.getElementById("next") as HTMLButtonElement;
-  const assertDisabled = () => {
-    for (const control of [input, go, prev, next]) assert.equal(control.disabled, true);
-  };
-  assertDisabled();
-  assert.equal(view.content.getAttribute("aria-busy"), "true");
-  view.load('{"value":1}', 2, 3);
-  assert.equal(view.content.getAttribute("aria-busy"), "false");
-  for (const control of [input, go, prev, next]) assert.equal(control.disabled, false);
-  view.click("raw");
-  next.click();
-  assert.deepEqual(view.sent.at(-1), { type: "move", delta: 1 });
-  view.load('{"value":2}', 3, 3);
-  assert.equal(view.document.querySelector(".tab.active")?.getAttribute("data-mode"), "raw");
-  assert.equal(view.content.textContent, '{"value":2}');
-  assert.equal(next.disabled, true);
-  prev.click();
-  assert.deepEqual(view.sent.at(-1), { type: "move", delta: -1 });
-  const sentBeforeInvalidInput = view.sent.length;
-  for (const value of ["", "0", "-1", "1.5", "4"]) {
-    input.value = value;
-    go.click();
-    input.dispatchEvent(new view.window.KeyboardEvent("keydown", { key: "Enter" }));
-  }
-  assert.equal(view.sent.length, sentBeforeInvalidInput);
-  input.value = "3";
-  input.dispatchEvent(new view.window.KeyboardEvent("keydown", { key: "Enter" }));
-  assert.deepEqual(view.sent.at(-1), { type: "goto", line: 3 });
-  view.receive({ type: "fatal", message: "Permission denied <file>" });
-  assertDisabled();
-  assert.equal(input.value, "");
-  assert.equal(view.content.getAttribute("aria-busy"), "false");
-  assert.match(view.content.textContent!, /Permission denied <file>/);
-  view.click("tree");
-  assert.match(view.content.textContent!, /Permission denied <file>/);
-  view.load('{"recovered":true}', 1, 1);
-  assert.equal(input.disabled, false);
-  assert.equal(go.disabled, false);
-  assert.equal(prev.disabled, true);
-  assert.equal(next.disabled, true);
-  view.receive({ type: "empty" });
-  assertDisabled();
-});
-
-test("file names and JSON fields remain inert text in every mode, including large records", t => {
-  const fileName = '\"><img src=x onerror="window.injected=true"> & records.jsonl';
-  const view = viewer(t, fileName);
-  const key = '<script>window.injected=true</script>';
-  const text = '<img src=x onerror="alert(1)"></script><script>window.injected=true</script>' + "x".repeat(1024 * 1024);
-  assert.equal(view.document.querySelector(".file-name")?.textContent, fileName);
-  assert.equal(view.document.querySelector(".file-name")?.getAttribute("title"), fileName);
-  view.load(JSON.stringify({ [key]: text }));
   for (const mode of ["pretty", "tree", "raw"]) {
     view.click(mode);
     assert.equal(view.content.querySelector("img, script"), null);
-    assert.ok(view.content.textContent?.includes(key));
-    assert.equal(view.content.querySelector(".string")?.textContent, JSON.stringify(text));
+    const links = [...view.content.querySelectorAll<HTMLAnchorElement>("a[href]")];
+    assert.deepEqual(links.map(link => link.href), [
+      "https://example.org/a%2Fb?q=a%26b&x=1#L18",
+      "http://example.org/wiki/A_(B)",
+    ], mode);
   }
-});
-
-test("Pretty folds nested values, preserves state across tabs, and resets for changed records", t => {
-  const view = viewer(t);
-  const value = { nested: { list: [{ text: 'braces {} [] and \\"quotes\\"', empty: {} }, []] }, tail: true };
-  const raw = JSON.stringify(value);
-  view.load(raw);
-  const pre = view.content.querySelector("pre")!;
-  assert.equal(pre.textContent, JSON.stringify(value, null, 2));
-  const toggles = [...pre.querySelectorAll<HTMLButtonElement>(".fold-toggle")];
-  assert.equal(toggles.length, 4); // Empty objects and arrays need no folding control.
-  assert.equal((view.document.getElementById("fold-controls") as HTMLElement).hidden, false);
-  const nested = toggles[1];
-  const body = view.document.getElementById(nested.getAttribute("aria-controls")!)!;
-  assert.equal(nested.parentElement?.querySelector(".key")?.textContent, '"nested":');
-  nested.click();
-  assert.equal(nested.getAttribute("aria-expanded"), "false");
-  assert.equal(body.hidden, true);
-  assert.equal(nested.getAttribute("aria-label"), "Expand object");
-  assert.equal((nested.parentElement?.querySelector(".fold-placeholder") as HTMLElement).hidden, false);
-  assert.equal((pre.querySelector(".pretty-body") as HTMLElement).hidden, false);
-  view.click("raw");
-  assert.equal((view.document.getElementById("fold-controls") as HTMLElement).hidden, true);
-  view.click("pretty");
-  assert.equal(view.content.querySelectorAll(".fold-toggle")[1].getAttribute("aria-expanded"), "false");
-  (view.document.getElementById("collapse-all") as HTMLButtonElement).click();
-  for (const toggle of view.content.querySelectorAll(".fold-toggle")) assert.equal(toggle.getAttribute("aria-expanded"), "false");
-  (view.document.getElementById("expand-all") as HTMLButtonElement).click();
-  for (const toggle of view.content.querySelectorAll(".fold-toggle")) assert.equal(toggle.getAttribute("aria-expanded"), "true");
-  view.content.querySelectorAll<HTMLButtonElement>(".fold-toggle")[1].click();
-  view.load(raw); // A repeated update for the same record keeps its fold state.
-  assert.equal(view.content.querySelectorAll(".fold-toggle")[1].getAttribute("aria-expanded"), "false");
-  view.load('{"changed":[1,2]}');
-  assert.equal(view.content.querySelector("pre")?.textContent, '{\n  "changed": [\n    1,\n    2\n  ]\n}');
-  assert.equal(view.content.querySelector(".fold-toggle")?.getAttribute("aria-expanded"), "true");
-  view.load(raw, 2);
-  assert.equal(view.content.querySelectorAll(".fold-toggle").length, 4);
-  assert.equal(view.content.querySelectorAll(".pretty-body[hidden]").length, 0);
-});
-
-test("Raw highlights source without changing escapes, number precision, duplicate keys, or malformed text", t => {
-  const view = viewer(t);
-  const raw = String.raw`  { "text" : "a\n\t\u4e2d\\b\"<img>{}", "n":9007199254740993, "n":1.00e+09, "bool":false, "nil":null }  `;
-  view.load(raw);
-  view.click("raw");
   assert.equal(view.content.textContent, raw);
   assert.deepEqual([...view.content.querySelectorAll(".number")].map(node => node.textContent), ["9007199254740993", "1.00e+09"]);
-  assert.equal(view.content.querySelector(".key")?.textContent, '"text" :');
-  assert.equal(view.content.querySelector(".string")?.textContent, String.raw`"a\n\t\u4e2d\\b\"<img>{}"`);
-  assert.equal(view.content.querySelector(".boolean")?.textContent, "false");
-  assert.equal(view.content.querySelector(".null")?.textContent, "null");
-  assert.equal(view.content.querySelector("img"), null);
-  view.load('{"broken": true, "number": -2.5e-3, "unterminated');
-  assert.equal(view.content.textContent, '{"broken": true, "number": -2.5e-3, "unterminated');
-  assert.equal(view.content.querySelector(".boolean")?.textContent, "true");
-  assert.equal(view.content.querySelector(".number")?.textContent, "-2.5e-3");
-  assert.equal(view.content.querySelector(".error"), null);
-  view.click("pretty");
-  assert.match(view.content.querySelector(".error")?.textContent!, /Invalid JSON/);
-  assert.equal((view.document.getElementById("fold-controls") as HTMLElement).hidden, true);
+  assert.equal(view.content.querySelector("a")?.textContent, String.raw`https:\/\/example.org\/a%2Fb?q=a%26b\u0026x=1#L18`);
 });
 
-test("bulk folding works in Tree and controls disappear for scalar, empty, and fatal states", t => {
-  const view = viewer(t);
-  view.load('{"nested":{"list":[1,2]}}');
-  view.click("tree");
-  const branches = [...view.content.querySelectorAll("details")];
-  assert.deepEqual(branches.map(branch => branch.open), [true, false, false]);
-  (view.document.getElementById("expand-all") as HTMLButtonElement).click();
-  assert.equal(view.content.querySelectorAll("details[open]").length, 3);
-  (view.document.getElementById("collapse-all") as HTMLButtonElement).click();
-  assert.equal(view.content.querySelectorAll("details[open]").length, 0);
-  view.click("pretty");
-  view.click("tree");
-  assert.equal(view.content.querySelectorAll("details[open]").length, 0);
-  view.click("pretty");
-  for (const source of ['null', '42', '"text"', '{}', '[]']) {
-    view.load(source);
-    assert.equal((view.document.getElementById("fold-controls") as HTMLElement).hidden, true);
-    assert.equal(view.content.textContent, source);
+test("links open through VS Code on platform modifier-click or keyboard activation", t => {
+  for (const platform of ["MacIntel", "Win32"]) {
+    const view = viewer(t, { platform });
+    const url = "https://bitbucket.org/CaioMGA/phaser-tetris";
+    view.load(JSON.stringify(url));
+    const link = view.content.querySelector<HTMLAnchorElement>("a[href]")!;
+    const opened: string[] = [];
+    // VS Code opens anchors through a bubbling window click listener.
+    view.window.addEventListener("click", event => {
+      if (event.target === link) {
+        opened.push(link.href);
+        event.preventDefault();
+      }
+    });
+    const click = (options: MouseEventInit) => link.dispatchEvent(new view.window.MouseEvent("click", {
+      bubbles: true, cancelable: true, button: 0, detail: 1, ...options,
+    }));
+
+    assert.equal(click({}), false);
+    assert.equal(click(platform === "MacIntel" ? { ctrlKey: true } : { metaKey: true }), false);
+    assert.deepEqual(opened, []);
+    click(platform === "MacIntel" ? { metaKey: true } : { ctrlKey: true });
+    click({ detail: 0 });
+    assert.deepEqual(opened, [url, url]);
   }
-  view.load('{"nested":[1]}');
-  view.receive({ type: "empty" });
-  assert.equal((view.document.getElementById("fold-controls") as HTMLElement).hidden, true);
-  view.load('{"nested":[1]}');
-  view.receive({ type: "fatal", message: "Unable to read" });
-  assert.equal((view.document.getElementById("fold-controls") as HTMLElement).hidden, true);
+});
+
+test("keyboard navigation reaches Raw for malformed rows and preserves the selected view", t => {
+  const view = viewer(t);
+  const raw = '{"broken": true, "number": -2.5e-3, "unterminated';
+  view.load(raw);
+  assert.match(view.content.textContent!, /Invalid JSON on line 1/);
+
+  for (const [key, mode] of [["ArrowRight", "tree"], ["End", "raw"], ["ArrowRight", "pretty"], ["ArrowLeft", "raw"]]) {
+    const active = view.document.querySelector<HTMLButtonElement>('[aria-selected="true"]')!;
+    view.key(active, key);
+    const selected = view.document.querySelector('[aria-selected="true"]');
+    assert.equal(selected?.id, "tab-" + mode);
+    assert.equal(view.document.activeElement, selected);
+    assert.equal(view.content.getAttribute("aria-labelledby"), selected?.id);
+  }
+  assert.equal(view.content.textContent, raw);
+  view.load('{"recovered":true}', 2, 2);
+  assert.equal(view.content.textContent, '{"recovered":true}');
+  view.key(view.byId("tab-raw"), "Home");
+  assert.match(view.content.textContent!, /\n  "recovered": true\n/);
+});
+
+test("record navigation opens the displayed source line through its breadcrumb", t => {
+  const folders = ["data", 'origin & <img src=x>', 'sources "raw"'];
+  const fileName = '"><img src=x> & repos.jsonl';
+  const view = viewer(t, { fileName, folders });
+  const trail = view.document.querySelector(".breadcrumbs")!;
+  assert.deepEqual([...trail.querySelectorAll(".breadcrumb-folder, .file-name")].map(node => node.textContent), [...folders, fileName]);
+  assert.equal(trail.querySelector("img"), null);
+  const source = view.byId("open-source");
+  source.click();
+  assert.deepEqual(view.sent.at(-1), { type: "openSource", line: 1 });
+
+  view.load("null", 1, 3);
+  const input = view.byId<HTMLInputElement>("line");
+  const prev = view.byId<HTMLButtonElement>("prev");
+  const next = view.byId<HTMLButtonElement>("next");
+  assert.equal(prev.disabled, true);
+  next.click();
+  assert.deepEqual(view.sent.at(-1), { type: "move", delta: 1 });
+
+  view.load("42", 2, 3);
+  prev.click();
+  assert.deepEqual(view.sent.at(-1), { type: "move", delta: -1 });
+  const sent = view.sent.length;
+  for (const invalid of ["", "1.5", "4"]) {
+    input.value = invalid;
+    view.byId("go").click();
+  }
+  assert.equal(view.sent.length, sent);
+
+  input.value = "3";
+  view.key(input, "Enter");
+  assert.deepEqual(view.sent.at(-1), { type: "goto", line: 3 });
+  source.click();
+  assert.deepEqual(view.sent.at(-1), { type: "openSource", line: 2 });
+  view.load("true", 3, 3);
+  assert.equal(next.disabled, true);
+  source.click();
+  assert.deepEqual(view.sent.at(-1), { type: "openSource", line: 3 });
+});
+
+test("indexing, errors and empty files pause navigation until a record is available", t => {
+  const view = viewer(t);
+  const input = view.byId<HTMLInputElement>("line");
+  const navigation = ["line", "go", "prev", "next"].map(id => view.byId<HTMLButtonElement>(id));
+  const folds = view.byId("fold-controls");
+  assert.match(view.content.textContent!, /Building/);
+  assert.ok(navigation.every(control => control.disabled));
+
+  for (const [message, detail] of [
+    [{ type: "fatal", message: "Permission denied <file>" }, "Permission denied <file>"],
+    [{ type: "empty" }, "This file has no lines."],
+  ] as const) {
+    view.load('{"nested":[1]}', 2, 3);
+    assert.ok(navigation.every(control => !control.disabled));
+    assert.equal(folds.hidden, false);
+    view.receive(message);
+    assert.ok(navigation.every(control => control.disabled));
+    assert.equal(folds.hidden, true);
+    assert.equal(input.value, "");
+    assert.ok(view.content.textContent?.includes(detail));
+  }
+  view.load("null");
+  assert.equal(view.content.textContent, "null");
+  assert.equal(input.disabled, false);
+  assert.equal(folds.hidden, true);
+});
+
+test("fold states stay with each view and reset when the row changes", t => {
+  const view = viewer(t);
+  const raw = '{"nested":{"list":[{"empty":{}},[]]},"tail":true}';
+  const toggles = () => [...view.content.querySelectorAll<HTMLButtonElement>(".fold-toggle")];
+  const prettyFoldStates = () => toggles().map(button => button.getAttribute("aria-expanded"));
+  const openTreeBranches = () => view.content.querySelectorAll("details[open]").length;
+  const toggleAll = (expanded: boolean) => view.byId(expanded ? "expand-all" : "collapse-all").click();
+
+  view.load(raw);
+  assert.equal(toggles().length, 4); // Empty objects and arrays need no folding control.
+  toggles()[1].click();
+  assert.deepEqual(prettyFoldStates(), ["true", "false", "true", "true"]);
+
+  view.click("tree");
+  assert.equal(openTreeBranches(), 1);
+  toggleAll(true);
+  assert.equal(openTreeBranches(), 6);
+  toggleAll(false);
+  assert.equal(openTreeBranches(), 0);
+  view.click("raw");
+  assert.equal(view.byId("fold-controls").hidden, true);
+  view.click("tree");
+  assert.equal(openTreeBranches(), 0);
+
+  view.click("pretty");
+  view.load(raw);
+  assert.equal(prettyFoldStates()[1], "false");
+  toggleAll(false);
+  assert.ok(prettyFoldStates().every(state => state === "false"));
+  toggleAll(true);
+  assert.ok(prettyFoldStates().every(state => state === "true"));
+  toggles()[1].click();
+  view.load(raw, 2);
+  assert.ok(prettyFoldStates().every(state => state === "true"));
+  view.click("tree");
+  assert.equal(openTreeBranches(), 1);
 });

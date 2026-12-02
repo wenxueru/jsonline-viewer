@@ -7,4 +7,3 @@ dist/**/*.map
 dist/test/**
 *.vsix
 AGENTS.md
-commit.tmp

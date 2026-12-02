@@ -1,13 +1,8 @@
 import type { JsonValue, JsonView, ViewMode, renderJson } from "./jsonRenderer";
-
-type HostMessage =
-  | { type: "indexProgress"; bytesRead: number; totalBytes: number }
-  | { type: "fatal"; message: string }
-  | { type: "empty" }
-  | { type: "line"; line: number; lineCount: number; raw: string; byteLength: number; fileSize: number };
+import type { ClientMessage, HostMessage, RecordMessage } from "./viewerProtocol";
 
 declare function acquireVsCodeApi(): {
-  postMessage(message: { type: "ready" } | { type: "goto"; line: number } | { type: "move"; delta: number }): void;
+  postMessage(message: ClientMessage): void;
 };
 
 // Embedded in the webview by viewerHtml; the renderer is its only injected dependency.
@@ -20,14 +15,10 @@ export function initializeViewer(render: typeof renderJson): void {
   const next = document.getElementById("next") as HTMLButtonElement;
   const goButton = document.getElementById("go") as HTMLButtonElement;
   const lineCount = document.getElementById("line-count")!;
-  const viewCaption = document.getElementById("view-caption")!;
   const foldControls = document.getElementById("fold-controls")!;
   const tabs = Array.from(document.querySelectorAll<HTMLButtonElement>(".tab"));
-  const captions: Record<ViewMode, string> = {
-    pretty: "Formatted JSON · foldable values",
-    tree: "Explore fields · click to expand",
-    raw: "Highlighted source · original text",
-  };
+  const linkModifier = /Mac|iPhone|iPad|iPod/.test(navigator.platform) ? "metaKey" : "ctrlKey";
+  const linkHint = linkModifier === "metaKey" ? "Follow link (⌘ + click)" : "Follow link (Ctrl + click)";
   let record: ReturnType<typeof createRecord> | undefined;
   let mode: ViewMode = "pretty";
 
@@ -53,33 +44,24 @@ export function initializeViewer(render: typeof renderJson): void {
     return panel;
   }
 
-  function createRecord(message: Extract<HostMessage, { type: "line" }>) {
+  function createRecord({ line, lineCount, raw }: RecordMessage) {
     let value: JsonValue = null;
     let error: string | undefined;
     try {
-      value = JSON.parse(message.raw);
+      value = JSON.parse(raw);
     } catch (cause) {
-      error = "Invalid JSON on line " + message.line + ": " + (cause as Error).message;
+      error = "Invalid JSON on line " + line + ": " + (cause as Error).message;
     }
     // Each retained view owns its fold state; replacing the record releases all views.
     const views: Partial<Record<ViewMode, JsonView>> = {};
     return {
-      line: message.line,
-      lineCount: message.lineCount,
-      raw: message.raw,
+      line,
+      lineCount,
+      raw,
       view(mode: ViewMode): JsonView {
-        if (!views[mode]) {
-          if (error && mode !== "raw") {
-            views[mode] = {
-              element: statePanel("error", error, "Select Raw to inspect the original record."),
-              foldable: false,
-              setExpanded() {},
-            };
-          } else {
-            views[mode] = render(mode, value, message.raw);
-          }
-        }
-        return views[mode];
+        return views[mode] ??= error && mode !== "raw"
+          ? { element: statePanel("error", error, "Select Raw to inspect the original record.") }
+          : render(mode, value, raw, linkHint);
       },
     };
   }
@@ -89,7 +71,7 @@ export function initializeViewer(render: typeof renderJson): void {
     const view = record.view(mode);
     content.replaceChildren(view.element);
     content.setAttribute("aria-busy", "false");
-    foldControls.hidden = !view.foldable;
+    foldControls.hidden = !view.setExpanded;
   }
 
   function go(): void {
@@ -102,8 +84,25 @@ export function initializeViewer(render: typeof renderJson): void {
   next.onclick = () => vscode.postMessage({ type: "move", delta: 1 });
   goButton.onclick = go;
   lineInput.onkeydown = event => { if (event.key === "Enter") go(); };
-  document.getElementById("expand-all")!.onclick = () => record?.view(mode).setExpanded(true);
-  document.getElementById("collapse-all")!.onclick = () => record?.view(mode).setExpanded(false);
+  document.getElementById("open-source")!.onclick = () =>
+    vscode.postMessage({ type: "openSource", line: record?.line ?? 1 });
+  document.getElementById("expand-all")!.onclick = () => record?.view(mode).setExpanded?.(true);
+  document.getElementById("collapse-all")!.onclick = () => record?.view(mode).setExpanded?.(false);
+
+  content.addEventListener("click", event => {
+    if (!(event.target instanceof Element) || !event.target.closest("a.json-link")) return;
+    // Let VS Code's webview link opener receive modifier-clicks and keyboard activation.
+    if (event.button === 0 && (event[linkModifier] || event.detail === 0)) return;
+    event.preventDefault();
+    event.stopPropagation();
+  });
+  function updateLinkModifier(event: MouseEvent | KeyboardEvent): void {
+    content.classList.toggle("follow-links", event[linkModifier]);
+  }
+  content.addEventListener("mousemove", updateLinkModifier);
+  window.addEventListener("keydown", updateLinkModifier);
+  window.addEventListener("keyup", updateLinkModifier);
+  window.addEventListener("blur", () => content.classList.remove("follow-links"));
 
   function selectTab(tab: HTMLButtonElement, focus = false): void {
     mode = tab.dataset.mode as ViewMode;
@@ -114,7 +113,6 @@ export function initializeViewer(render: typeof renderJson): void {
       candidate.tabIndex = active ? 0 : -1;
     }
     content.setAttribute("aria-labelledby", tab.id);
-    viewCaption.textContent = captions[mode];
     if (focus) tab.focus();
     showView();
   }

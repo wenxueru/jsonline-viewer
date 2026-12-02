@@ -8,7 +8,7 @@ export interface IndexProgress {
 /** A byte-offset line index. File contents are never retained in memory. */
 export class IndexedLineFile {
   private constructor(
-    readonly path: string,
+    private readonly path: string,
     readonly size: number,
     private readonly starts: number[],
   ) {}
@@ -25,7 +25,7 @@ export class IndexedLineFile {
       throw new Error("The file is too large for safe byte offsets in Node.js.");
     }
 
-    const starts: number[] = stat.size === 0 ? [] : [0];
+    const starts = [0];
     let offset = 0;
     let lastProgress = 0;
     const stream = createReadStream(path, { highWaterMark: 4 * 1024 * 1024 });
@@ -40,16 +40,14 @@ export class IndexedLineFile {
       offset += bytes.length;
       if (onProgress && offset - lastProgress >= 16 * 1024 * 1024) {
         lastProgress = offset;
-        onProgress({ bytesRead: offset, totalBytes: stat.size });
+        onProgress({ bytesRead: offset, totalBytes: Math.max(stat.size, offset) });
       }
     }
 
-    // A terminal LF ends the final real line; it does not create a phantom line.
-    if (starts.at(-1) === stat.size) {
-      starts.pop();
-    }
-    onProgress?.({ bytesRead: stat.size, totalBytes: stat.size });
-    return new IndexedLineFile(path, stat.size, starts);
+    // EOF is not a line start, even for an empty file.
+    if (starts.at(-1) === offset) starts.pop();
+    onProgress?.({ bytesRead: offset, totalBytes: offset });
+    return new IndexedLineFile(path, offset, starts);
   }
 
   get lineCount(): number {
@@ -63,7 +61,7 @@ export class IndexedLineFile {
     const index = lineNumber - 1;
     const start = this.starts[index];
     const end = index + 1 < this.starts.length ? this.starts[index + 1] : this.size;
-    let length = end - start;
+    const length = end - start;
     const handle = await fs.open(this.path, "r");
     try {
       const buffer = Buffer.allocUnsafe(length);
@@ -73,10 +71,11 @@ export class IndexedLineFile {
         if (result.bytesRead === 0) break;
         read += result.bytesRead;
       }
-      length = read;
-      if (length > 0 && buffer[length - 1] === 0x0a) length--;
-      if (length > 0 && buffer[length - 1] === 0x0d) length--;
-      return buffer.subarray(0, length).toString("utf8");
+      if (read > 0 && buffer[read - 1] === 0x0a) {
+        read--;
+        if (read > 0 && buffer[read - 1] === 0x0d) read--;
+      }
+      return buffer.subarray(0, read).toString("utf8");
     } finally {
       await handle.close();
     }

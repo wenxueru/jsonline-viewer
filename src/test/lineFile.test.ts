@@ -2,59 +2,46 @@ import assert from "node:assert/strict";
 import { mkdtemp, open, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { IndexedLineFile } from "../lineFile";
 
-test("indexes LF/CRLF without creating a terminal phantom line", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "jsonl-viewer-unit-"));
-  try {
-    const path = join(dir, "sample.jsonl");
-    await writeFile(path, '{"a":1}\r\n{"b":2}\n');
+async function samplePath(t: TestContext): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), "jsonl-viewer-test-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  return join(dir, "sample.jsonl");
+}
+
+test("indexes physical lines with LF, CRLF, empty, and unterminated records", async t => {
+  const path = await samplePath(t);
+  for (const [raw, expected] of [
+    ["", []],
+    ["\n", [""]],
+    ['{"a":1}\r\n{"b":2}\n', ['{"a":1}', '{"b":2}']],
+    ['{"name":"中文"}\n{"name":"日本語"}', ['{"name":"中文"}', '{"name":"日本語"}']],
+    ['{"x":1}\r', ['{"x":1}\r']],
+  ] as const) {
+    await writeFile(path, raw);
     const file = await IndexedLineFile.open(path);
-    assert.equal(file.lineCount, 2);
-    assert.equal(await file.readLine(1), '{"a":1}');
-    assert.equal(await file.readLine(2), '{"b":2}');
-    await assert.rejects(file.readLine(3), RangeError);
-  } finally {
-    await rm(dir, { recursive: true, force: true });
+    assert.equal(file.lineCount, expected.length);
+    assert.deepEqual(await Promise.all(expected.map((_, index) => file.readLine(index + 1))), expected);
+    await assert.rejects(file.readLine(expected.length + 1), RangeError);
   }
 });
 
-test("reads only the requested line from a 50 MiB+ file with 1 MiB records", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "jsonl-viewer-large-"));
+test("finds a requested large row across index chunks", async t => {
+  const path = await samplePath(t);
+  const payload = "x".repeat(1024 * 1024);
+  const handle = await open(path, "w");
   try {
-    const path = join(dir, "large.jsonl");
-    const handle = await open(path, "w");
-    const payload = "x".repeat(1024 * 1024);
-    try {
-      for (let i = 1; i <= 51; i++) {
-        await handle.write(`${JSON.stringify({ line: i, payload })}\n`);
-      }
-    } finally {
-      await handle.close();
+    for (let line = 1; line <= 51; line++) {
+      await handle.write(JSON.stringify({ line, payload }) + "\n");
     }
-    const file = await IndexedLineFile.open(path);
-    assert.equal(file.lineCount, 51);
-    const value = JSON.parse(await file.readLine(37)) as { line: number; payload: string };
-    assert.equal(value.line, 37);
-    assert.equal(value.payload.length, 1024 * 1024);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await handle.close();
   }
-});
-
-test("handles empty files and a blank line", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "jsonl-viewer-empty-"));
-  try {
-    const emptyPath = join(dir, "empty.jsonl");
-    const blankPath = join(dir, "blank.jsonl");
-    await writeFile(emptyPath, "");
-    await writeFile(blankPath, "\n");
-    assert.equal((await IndexedLineFile.open(emptyPath)).lineCount, 0);
-    const blank = await IndexedLineFile.open(blankPath);
-    assert.equal(blank.lineCount, 1);
-    assert.equal(await blank.readLine(1), "");
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
+  const file = await IndexedLineFile.open(path);
+  assert.equal(file.lineCount, 51);
+  const value = JSON.parse(await file.readLine(37)) as { line: number; payload: string };
+  assert.equal(value.line, 37);
+  assert.equal(value.payload, payload);
 });

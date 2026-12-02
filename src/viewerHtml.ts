@@ -11,8 +11,16 @@ const htmlEntities: Record<string, string> = {
   "'": "&#39;",
 };
 
-export function viewerHtml(fileName = "JSON Lines"): string {
-  const escapedFileName = fileName.replace(/[&<>"']/g, character => htmlEntities[character]);
+function escapeHtml(text: string): string {
+  return text.replace(/[&<>"']/g, character => htmlEntities[character]);
+}
+
+export function viewerHtml(fileName = "JSON Lines", folders: readonly string[] = []): string {
+  const escapedFileName = escapeHtml(fileName);
+  const folderCrumbs = folders.map(folder => {
+    const label = escapeHtml(folder);
+    return `<span class="breadcrumb-folder" title="${label}">${label}</span><span class="breadcrumb-separator" aria-hidden="true"></span>`;
+  }).join("");
   const nonce = randomBytes(16).toString("hex");
   return String.raw`<!doctype html>
 <html lang="en"><head><meta charset="UTF-8">
@@ -22,7 +30,10 @@ export function viewerHtml(fileName = "JSON Lines"): string {
 <div class="app-shell">
 <div class="viewer-header">
 <header class="toolbar">
-  <div class="brand"><span class="brand-mark" aria-hidden="true">{ }</span><span class="file-name" title="${escapedFileName}">${escapedFileName}</span></div>
+  <nav class="breadcrumbs" aria-label="Source path">
+    <span class="breadcrumb-folders">${folderCrumbs}</span>
+    <span class="breadcrumb-file"><span class="file-icon" aria-hidden="true">{ }</span><button id="open-source" class="file-name" type="button" aria-label="Open source file ${escapedFileName} at the current record" title="${escapedFileName}">${escapedFileName}</button></span>
+  </nav>
   <div class="record-navigation" role="group" aria-label="Record navigation">
     <button id="prev" class="icon-button" type="button" aria-label="Previous record" title="Previous record" disabled><svg viewBox="0 0 16 16" width="16" height="16" fill="none" aria-hidden="true"><path d="m10 3-5 5 5 5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
     <div class="line-control"><label for="line">Record</label><input id="line" aria-label="Record number" type="number" min="1" step="1" value="1" disabled><span id="line-count" class="line-count">/ —</span></div>
@@ -40,7 +51,6 @@ export function viewerHtml(fileName = "JSON Lines"): string {
     <button id="expand-all" type="button">Expand all</button>
     <button id="collapse-all" type="button">Collapse all</button>
   </div>
-  <span id="view-caption" class="sr-only">Formatted JSON · foldable values</span>
 </div>
 </div>
 <main id="content" class="viewer-content" role="tabpanel" aria-labelledby="tab-pretty" tabindex="0" aria-busy="true"><div class="state-panel loading-state"><span class="state-symbol" aria-hidden="true"></span><strong class="state-title">Building byte-offset index…</strong><p class="state-description">Your records will appear here as soon as indexing finishes.</p></div></main>
