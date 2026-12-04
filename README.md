@@ -1,53 +1,56 @@
-# JSONLine Viewer
+<div align="center">
+  <img src="resources/icon.png" alt="JSONLine Viewer logo" width="104" height="104">
+  <h1>JSONLine Viewer</h1>
+  <p><strong>Preview large JSON Lines files, one record at a time.</strong></p>
+  <p>A read-only VS Code extension for <code>.jsonl</code> and <code>.ndjson</code>.</p>
+  <p>
+    <a href="https://github.com/wenxueru/jsonline-viewer/releases/latest"><img src="https://img.shields.io/github/v/release/wenxueru/jsonline-viewer?color=1677C8" alt="Latest GitHub release"></a>
+    <img src="https://img.shields.io/badge/VS_Code-1.85%2B-1677C8" alt="VS Code 1.85 or later">
+    <a href="https://github.com/wenxueru/jsonline-viewer/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-22845E" alt="Apache License 2.0"></a>
+  </p>
+  <p>
+    <a href="https://github.com/wenxueru/jsonline-viewer/releases/latest/download/large-jsonl-viewer.vsix"><strong>Download VSIX</strong></a>
+    · <a href="#quick-start">Quick start</a>
+    · <a href="https://github.com/wenxueru/jsonline-viewer/blob/main/README.zh-CN.md">简体中文</a>
+  </p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/wenxueru/jsonline-viewer/main/resources/preview.png">
+    <img src="resources/preview-light.png" alt="Pretty view showing a source breadcrumb, a clickable URL, and a folded object" width="880">
+  </picture>
+</div>
 
-**English** · [简体中文](README.zh-CN.md)
+## Quick start
 
-Preview `.jsonl` and `.ndjson` files one record at a time in VS Code. The preview is read-only and follows the active theme.
+1. Download [`large-jsonl-viewer.vsix`](https://github.com/wenxueru/jsonline-viewer/releases/latest/download/large-jsonl-viewer.vsix), then run **Extensions: Install from VSIX...** and **Developer: Reload Window** in VS Code. For Remote SSH, run both commands in the connected window.
+2. Open a `.jsonl` or `.ndjson` file and click **Preview** in the editor toolbar. [Try the sample file.](examples/sample.jsonl)
+3. Use the arrows or enter a **Record** number and click **Go**. The preview follows the source cursor and unsaved edits. Click its filename to jump back to the displayed record.
 
-| Dark | Light |
-| --- | --- |
-| ![Dark preview](resources/preview.png) | ![Light preview](resources/preview-light.png) |
-
-## Open and navigate
-
-1. Open a JSON Lines file, put the cursor on a record, and click **Preview** in the editor toolbar. You can also run **JSONLine Viewer: Preview** from the Command Palette. [Try the sample file](examples/sample.jsonl).
-2. Use the arrows in the preview to move between records, or enter a **Record** number and click **Go**. The preview also follows the source cursor and unsaved edits.
-3. Click the filename in the breadcrumb to jump to the displayed record in the source editor.
-
-To browse a large file directly from disk, run **JSONLine Viewer: Open File**. The preview indexes line offsets up front, then reads individual records as you navigate.
+For large files, run **JSONLine Viewer: Open File** from the Command Palette. The extension indexes byte offsets up front and reads only the selected record as you browse.
 
 ## Choose a view
 
-| View | What you can do |
+| View | Use it to |
 | --- | --- |
-| **Pretty** | Read indented JSON with syntax highlighting and see line breaks and tabs inside strings. |
-| **Tree** | Explore nested fields and arrays. |
-| **Raw** | Inspect the original line, including malformed JSON, whitespace, escapes, duplicate keys, and number literals. |
+| **Pretty** | Read indented JSON with syntax highlighting, visible line breaks and tabs in strings, and collapsible objects and arrays. |
+| **Tree** | Explore nested fields and arrays one level at a time. |
+| **Raw** | Inspect the exact source line, including malformed JSON, whitespace, escapes, duplicate keys, and number literals. |
 
-- In **Pretty** and **Tree**, fold individual objects or arrays, or use **Expand all** and **Collapse all**. Each view keeps its folding state for the current record.
-- Open HTTP(S) links with **⌘ + click** on macOS or **Ctrl + click** on Windows and Linux. Drag to select link text for copying.
-- For VS Code’s built-in JSON folding, bracket matching, diagnostics, and Find, run **JSONLine Viewer: Native JSON Preview** with the source editor active. Use its title-bar arrows or **Go to Row...** to change records.
+Pretty and Tree remember their folding state for the current record. Open HTTP(S) links with **⌘ + click** on macOS or **Ctrl + click** on Windows and Linux.
 
-## Install
-
-Install `large-jsonl-viewer.vsix` in VS Code 1.85 or later.
-
-- **Local VS Code.** Run `code --install-extension ./large-jsonl-viewer.vsix --force`.
-- **Remote SSH.** Run **Extensions: Install from VSIX...** in the connected window and select `large-jsonl-viewer.vsix`. Install it on the SSH host that holds the file.
-
-Run **Developer: Reload Window** in the window where you installed the extension.
+For VS Code’s built-in JSON folding, bracket matching, diagnostics, and Find, run **JSONLine Viewer: Native JSON Preview** with the source editor active.
 
 ## Build from source
 
-With Node.js 22 or later, install the dependencies and build the VSIX. Packaging runs the tests.
+Use Node.js 22 or later.
 
 ```sh
 npm ci
 npm run package
+code --install-extension ./large-jsonl-viewer.vsix --force
 ```
 
-- `npm run compile` builds the extension into `dist/`.
-- `npm test` compiles and tests file indexing and preview behavior.
-- `npm run clean` removes the build output and VSIX.
+`npm run package` runs the tests before building the VSIX. Run `npm test` for tests alone and `npm run clean` to remove generated files.
+
+## License
 
 [Apache License 2.0](LICENSE)
