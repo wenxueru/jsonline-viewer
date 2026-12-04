@@ -54,14 +54,25 @@ export function initializeViewer(render: typeof renderJson): void {
     }
     // Each retained view owns its fold state; replacing the record releases all views.
     const views: Partial<Record<ViewMode, JsonView>> = {};
+
+    function createView(mode: ViewMode): JsonView {
+      if (mode === "raw") return render(mode, value, raw, linkHint);
+      if (error) return { element: statePanel("error", error, "Select Raw to inspect the original record.") };
+      try {
+        return render(mode, value, raw, linkHint);
+      } catch (cause) {
+        if (!(cause instanceof RangeError)) throw cause;
+        const title = "Record " + line + " is too large or deeply nested for this view.";
+        return { element: statePanel("error", title, "Select Raw to inspect the original record.") };
+      }
+    }
+
     return {
       line,
       lineCount,
       raw,
       view(mode: ViewMode): JsonView {
-        return views[mode] ??= error && mode !== "raw"
-          ? { element: statePanel("error", error, "Select Raw to inspect the original record.") }
-          : render(mode, value, raw, linkHint);
+        return views[mode] ??= createView(mode);
       },
     };
   }
@@ -69,7 +80,8 @@ export function initializeViewer(render: typeof renderJson): void {
   function showView(): void {
     if (!record) return;
     const view = record.view(mode);
-    content.replaceChildren(view.element);
+    // Metadata-only updates must leave the selection and focus inside the record alone.
+    if (content.firstElementChild !== view.element) content.replaceChildren(view.element);
     content.setAttribute("aria-busy", "false");
     foldControls.hidden = !view.setExpanded;
   }

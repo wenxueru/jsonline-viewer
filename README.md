@@ -14,15 +14,15 @@ Preview `.jsonl` and `.ndjson` files one record at a time in VS Code. The previe
 2. Use the arrows in the preview to move between records, or enter a **Record** number and click **Go**. The preview also follows the source cursor and unsaved edits.
 3. Click the filename in the breadcrumb to jump to the displayed record in the source editor.
 
-For large files, run **JSONLine Viewer: Open File**. It indexes byte offsets in a single scan and reads the selected record as you navigate.
+To browse a large file directly from disk, run **JSONLine Viewer: Open File**. The preview indexes line offsets up front, then reads individual records as you navigate.
 
 ## Choose a view
 
 | View | What you can do |
 | --- | --- |
-| **Pretty** | Read indented JSON with syntax highlighting. Line breaks and tabs in strings appear as whitespace. |
+| **Pretty** | Read indented JSON with syntax highlighting and see line breaks and tabs inside strings. |
 | **Tree** | Explore nested fields and arrays. |
-| **Raw** | Read the original line, including whitespace, escapes, duplicate keys, and numeric precision. Use this view to inspect a line that fails to parse. |
+| **Raw** | Inspect the original line, including malformed JSON, whitespace, escapes, duplicate keys, and number literals. |
 
 - In **Pretty** and **Tree**, fold individual objects or arrays, or use **Expand all** and **Collapse all**. Each view keeps its folding state for the current record.
 - Open HTTP(S) links with **⌘ + click** on macOS or **Ctrl + click** on Windows and Linux. Drag to select link text for copying.
@@ -30,23 +30,24 @@ For large files, run **JSONLine Viewer: Open File**. It indexes byte offsets in 
 
 ## Install
 
-The extension runs on VS Code 1.85 or later. Building the VSIX requires Node.js 20 or later.
-
-```sh
-npm ci
-npm run package
-```
+Install `large-jsonl-viewer.vsix` in VS Code 1.85 or later.
 
 - **Local VS Code.** Run `code --install-extension ./large-jsonl-viewer.vsix --force`.
 - **Remote SSH.** Run **Extensions: Install from VSIX...** in the connected window and select `large-jsonl-viewer.vsix`. Install it on the SSH host that holds the file.
 
 Run **Developer: Reload Window** in the window where you installed the extension.
 
-## Development
+## Build from source
+
+With Node.js 22 or later, install the dependencies and build the VSIX. Packaging runs the tests.
+
+```sh
+npm ci
+npm run package
+```
 
 - `npm run compile` builds the extension into `dist/`.
 - `npm test` compiles and tests file indexing and preview behavior.
-- `npm run package` cleans, tests, and builds `large-jsonl-viewer.vsix`.
 - `npm run clean` removes the build output and VSIX.
 
-[MIT License](LICENSE)
+[Apache License 2.0](LICENSE)

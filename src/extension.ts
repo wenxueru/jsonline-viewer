@@ -100,12 +100,6 @@ interface NativePreviewSession {
   request: number;
 }
 
-function documentJsonlLineCount(document: vscode.TextDocument): number {
-  return document.lineAt(document.lineCount - 1).text === ""
-    ? document.lineCount - 1
-    : document.lineCount;
-}
-
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -119,33 +113,51 @@ function formatJsonRow(raw: string): string {
   }
 }
 
+interface PreviewRows {
+  readonly lineCount: number;
+  readonly size?: number;
+  readLine(line: number): string | Promise<string>;
+}
+
 /** Reads unsaved edits from the source editor and falls back to disk when it closes. */
 class PreviewSource {
-  private pendingIndex?: Promise<IndexedLineFile>;
+  private diskIndex?: Promise<IndexedLineFile>;
 
   constructor(readonly uri: vscode.Uri, public document?: vscode.TextDocument) {}
 
   invalidateIndex(): void {
-    this.pendingIndex = undefined;
+    this.diskIndex = undefined;
   }
 
   closeDocument(document: vscode.TextDocument): void {
     if (this.document === document) this.document = undefined;
   }
 
-  async index(onProgress?: (progress: IndexProgress) => void): Promise<IndexedLineFile> {
-    if (!this.pendingIndex) {
-      const started = IndexedLineFile.open(this.uri.fsPath, onProgress && (progress => {
-        if (this.pendingIndex === started) onProgress(progress);
-      }));
-      this.pendingIndex = started;
+  rows(onProgress?: (progress: IndexProgress) => void): PreviewRows | Promise<PreviewRows> {
+    const document = this.document;
+    if (document) {
+      const lastLine = document.lineCount;
+      return {
+        lineCount: document.lineAt(lastLine - 1).text === "" ? lastLine - 1 : lastLine,
+        readLine: line => document.lineAt(line - 1).text,
+      };
     }
-    const pending = this.pendingIndex;
+    return this.index(onProgress);
+  }
+
+  private async index(onProgress?: (progress: IndexProgress) => void): Promise<PreviewRows> {
+    if (!this.diskIndex) {
+      const started = IndexedLineFile.open(this.uri.fsPath, onProgress && (progress => {
+        if (this.diskIndex === started && !this.document) onProgress(progress);
+      }));
+      this.diskIndex = started;
+    }
+    const pending = this.diskIndex;
     try {
       const indexed = await pending;
-      return this.pendingIndex === pending ? indexed : this.index(onProgress);
+      return this.diskIndex === pending ? indexed : this.rows(onProgress);
     } catch (error) {
-      if (this.pendingIndex === pending) this.invalidateIndex();
+      if (this.diskIndex === pending) this.invalidateIndex();
       throw error;
     }
   }
@@ -259,18 +271,15 @@ class NativePreviewProvider implements vscode.TextDocumentContentProvider, vscod
     const request = ++session.request;
     session.line = requestedLine;
     try {
-      const document = session.source.document;
-      const indexed = document ? undefined : await session.source.index();
+      const rows = await session.source.rows();
       if (request !== session.request) return;
-      const lineCount = document ? documentJsonlLineCount(document) : indexed!.lineCount;
+      const { lineCount } = rows;
       const line = Math.max(1, Math.min(lineCount, requestedLine));
       session.line = line;
-      const raw = lineCount === 0
-        ? "null"
-        : document?.lineAt(line - 1).text ?? await indexed!.readLine(line);
+      const raw = lineCount ? await rows.readLine(line) : undefined;
       if (request !== session.request) return;
       session.lineCount = lineCount;
-      session.content = formatJsonRow(raw);
+      session.content = raw === undefined ? "null\n" : formatJsonRow(raw);
       this.changed.fire(session.preview);
       this.refreshStatus();
     } catch (error) {
@@ -391,21 +400,18 @@ class ViewerPanel {
     const request = ++this.request;
     this.currentLine = Math.max(1, requestedLine);
     try {
-      const document = this.source.document;
-      const indexed = document ? undefined : await this.source.index(progress => {
-        if (!this.source.document) this.post({ type: "indexProgress", ...progress });
-      });
-      const fileSize = indexed?.size ?? this.fileSize ?? (await vscode.workspace.fs.stat(this.source.uri)).size;
+      const rows = await this.source.rows(progress => this.post({ type: "indexProgress", ...progress }));
+      const fileSize = rows.size ?? this.fileSize ?? (await vscode.workspace.fs.stat(this.source.uri)).size;
       if (request !== this.request) return;
       this.fileSize = fileSize;
-      const lineCount = document ? documentJsonlLineCount(document) : indexed!.lineCount;
+      const { lineCount } = rows;
       if (lineCount === 0) {
         this.post({ type: "empty" });
         return;
       }
       const line = Math.min(lineCount, this.currentLine);
       this.currentLine = line;
-      const raw = document?.lineAt(line - 1).text ?? await indexed!.readLine(line);
+      const raw = await rows.readLine(line);
       if (request === this.request) {
         this.post({
           type: "line",

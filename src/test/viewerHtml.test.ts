@@ -33,7 +33,7 @@ function viewer(t: TestContext, { fileName, folders, platform }: {
 
 test("Pretty and Tree show readable JSON while Raw preserves the original source", t => {
   const view = viewer(t);
-  const raw = String.raw`  { "n":9007199254740993, "n":1.00e+09, "<script>": "first\nsecond\tvalue\r\nthird <img src=x>", "literal":"literal\\n", "bool":false, "links":["https:\/\/example.org\/a%2Fb?q=a%26b\u0026x=1#L18","See http://example.org/wiki/A_(B) today.","command:test","file:///tmp/demo","javascript:void(0)"] }  `;
+  const raw = String.raw`  { "n":9007199254740993, "n":1.00e+09, "<script>": "first\nsecond\tvalue\r\nthird <img src=x>", "literal":"literal\\n", "bool":false, "links":["https:\/\/example.org\/a%2Fb?q=a%26b\u0026x=1#L18","See http://example.org/wiki/A_(B) today.","See (https://example.org),(https://example.com).","command:test","file:///tmp/demo","javascript:void(0)"] }  `;
   view.load(raw);
   assert.equal(view.document.querySelector('[aria-selected="true"]')?.id, "tab-pretty");
   assert.match(view.content.textContent!, /first\nsecond\tvalue\r\nthird <img src=x>/);
@@ -47,6 +47,8 @@ test("Pretty and Tree show readable JSON while Raw preserves the original source
     assert.deepEqual(links.map(link => link.href), [
       "https://example.org/a%2Fb?q=a%26b&x=1#L18",
       "http://example.org/wiki/A_(B)",
+      "https://example.org/",
+      "https://example.com/",
     ], mode);
   }
   assert.equal(view.content.textContent, raw);
@@ -142,6 +144,28 @@ test("record navigation opens the displayed source line through its breadcrumb",
   assert.deepEqual(view.sent.at(-1), { type: "openSource", line: 3 });
 });
 
+test("deep records replace the previous preview and remain available in Raw", t => {
+  const view = viewer(t);
+  const errors: string[] = [];
+  view.window.addEventListener("error", event => {
+    errors.push(event.message);
+    event.preventDefault();
+  });
+  view.load('{"previous":true}');
+  const raw = "[".repeat(10_000) + "0" + "]".repeat(10_000);
+  view.load(raw, 2, 2);
+  assert.match(view.content.textContent!, /too large or deeply nested/i);
+  assert.doesNotMatch(view.content.textContent!, /previous/);
+  view.byId("open-source").click();
+  assert.deepEqual(view.sent.at(-1), { type: "openSource", line: 2 });
+
+  view.click("tree");
+  assert.match(view.content.textContent!, /too large or deeply nested/i);
+  view.click("raw");
+  assert.equal(view.content.textContent, raw);
+  assert.deepEqual(errors, []);
+});
+
 test("indexing, errors and empty files pause navigation until a record is available", t => {
   const view = viewer(t);
   const input = view.byId<HTMLInputElement>("line");
@@ -194,7 +218,10 @@ test("fold states stay with each view and reset when the row changes", t => {
   assert.equal(openTreeBranches(), 0);
 
   view.click("pretty");
-  view.load(raw);
+  const focusedToggle = toggles()[1];
+  focusedToggle.focus();
+  view.load(raw, 1, 3);
+  assert.equal(view.document.activeElement, focusedToggle);
   assert.equal(prettyFoldStates()[1], "false");
   toggleAll(false);
   assert.ok(prettyFoldStates().every(state => state === "false"));

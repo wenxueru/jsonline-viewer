@@ -19,6 +19,8 @@ export function renderJson(mode: ViewMode, value: JsonValue, raw: string, linkHi
 
   const whitespace: Record<string, string> = { "\\n": "\n", "\\r": "\r", "\\t": "\t" };
   const escapes = /\\(?:u[0-9a-fA-F]{4}|.)/g;
+  const urlBoundary = /[()\s\u0000-\u001f\u007f<>"`\\]/g;
+  const trailingPunctuation = /[.,;:!?'’。，；：！？]/u;
 
   function displayString(text: string): string {
     return mode === "pretty"
@@ -26,14 +28,25 @@ export function renderJson(mode: ViewMode, value: JsonValue, raw: string, linkHi
       : text;
   }
 
-  function trimEmbeddedUrl(url: string): string {
-    const trimmed = url.replace(/[.,;:!?'’。，；：！？]+$/u, "");
+  function urlEnd(text: string, start: number): number {
+    urlBoundary.lastIndex = start;
+    let end = text.length;
+    let unmatchedClose: number | undefined;
     let depth = 0;
-    for (const match of trimmed.matchAll(/[()]/g)) {
-      depth += match[0] === "(" ? 1 : -1;
-      if (depth < 0) return trimmed.slice(0, match.index);
+    for (let match = urlBoundary.exec(text); match; match = urlBoundary.exec(text)) {
+      if (match[0] === "(") depth++;
+      else if (match[0] === ")" && depth) depth--;
+      else if (match[0] === ")" && start === 0) unmatchedClose ??= match.index;
+      else {
+        end = match.index;
+        break;
+      }
     }
-    return trimmed;
+    // Keep punctuation when the entire string is a URL.
+    if (start === 0 && end === text.length) return end;
+    end = unmatchedClose ?? end;
+    while (end > start && trailingPunctuation.test(text[end - 1])) end--;
+    return end;
   }
 
   function stringToken(source: string, decoded?: string): HTMLSpanElement {
@@ -60,24 +73,26 @@ export function renderJson(mode: ViewMode, value: JsonValue, raw: string, linkHi
 
     const token = element("span", "", "string");
     let previousEnd = 0;
-    const urls = /\bhttps?:\/\/(?![/?#])[^\s\u0000-\u001f\u007f<>"`\\]+/gi;
-    for (const match of decoded.matchAll(urls)) {
-      const url = match[0] === decoded ? decoded : trimEmbeddedUrl(match[0]);
+    const urls = /\bhttps?:\/\/(?![/?#])/gi;
+    for (let match = urls.exec(decoded); match; match = urls.exec(decoded)) {
+      const end = urlEnd(decoded, match.index);
+      urls.lastIndex = end;
+      const url = decoded.slice(match.index, end);
       try {
         new URL(url);
       } catch {
         continue;
       }
       const start = sourceOffset(match.index);
-      const end = sourceOffset(match.index + url.length);
-      const link = element("a", displayString(source.slice(start, end)), "json-link");
+      const sourceEnd = sourceOffset(end);
+      const link = element("a", displayString(source.slice(start, sourceEnd)), "json-link");
       link.href = url;
       link.draggable = false;
       const hint = element("span");
       hint.title = linkHint;
       hint.append(link);
       token.append(displayString(source.slice(previousEnd, start)), hint);
-      previousEnd = end;
+      previousEnd = sourceEnd;
     }
     token.append(displayString(source.slice(previousEnd)));
     return token;
@@ -88,7 +103,8 @@ export function renderJson(mode: ViewMode, value: JsonValue, raw: string, linkHi
     return element("span", String(value), value === null ? "null" : typeof value);
   }
 
-  function tree(value: JsonValue, name?: string, root = false): HTMLElement {
+  function tree(value: JsonValue, name?: string, depth = 0): HTMLElement {
+    if (depth === 512) throw new RangeError("JSON tree is too deeply nested");
     if (value === null || typeof value !== "object") {
       const row = element("div", "", "tree-row");
       if (name !== undefined) row.append(element("span", name + ": ", "key"));
@@ -99,8 +115,8 @@ export function renderJson(mode: ViewMode, value: JsonValue, raw: string, linkHi
     }
     const isArray = Array.isArray(value);
     const entries = Object.entries(value);
-    const details = element("details", "", root ? "tree-node tree-root" : "tree-node");
-    details.open = root;
+    const details = element("details", "", "tree-node");
+    details.open = depth === 0;
     folds.push(expanded => { details.open = expanded; });
     const label = isArray ? "item" : "key";
     const summary = element("summary", "", "tree-summary");
@@ -110,7 +126,7 @@ export function renderJson(mode: ViewMode, value: JsonValue, raw: string, linkHi
       element("span", entries.length + " " + label + (entries.length === 1 ? "" : "s"), "tree-count"),
     );
     const children = element("div", "", "tree-children");
-    for (const [key, child] of entries) children.append(tree(child, key));
+    for (const [key, child] of entries) children.append(tree(child, key, depth + 1));
     details.append(summary, children);
     return details;
   }
@@ -197,7 +213,7 @@ export function renderJson(mode: ViewMode, value: JsonValue, raw: string, linkHi
 
   const surface = element("div", "", "document-surface " + mode + "-surface");
   switch (mode) {
-    case "tree": surface.append(tree(value, undefined, true)); break;
+    case "tree": surface.append(tree(value)); break;
     case "pretty": surface.append(highlighted(JSON.stringify(value, null, 2), true)); break;
     case "raw": surface.append(highlighted(raw, false)); break;
   }

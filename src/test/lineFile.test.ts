@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, open, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -28,20 +28,17 @@ test("indexes physical lines with LF, CRLF, empty, and unterminated records", as
   }
 });
 
-test("finds a requested large row across index chunks", async t => {
+test("reads a row that spans index chunks and preserves its UTF-8 text", async t => {
   const path = await samplePath(t);
-  const payload = "x".repeat(1024 * 1024);
-  const handle = await open(path, "w");
-  try {
-    for (let line = 1; line <= 51; line++) {
-      await handle.write(JSON.stringify({ line, payload }) + "\n");
-    }
-  } finally {
-    await handle.close();
-  }
+  const precedingRow = "null\n";
+  const startOfRow = '{"text":"';
+  // Put the first byte of a multibyte character at the end of the 4 MiB scan chunk.
+  const padding = "x".repeat(4 * 1024 * 1024 - Buffer.byteLength(precedingRow + startOfRow) - 1);
+  const row = startOfRow + padding + '中文"}';
+  await writeFile(path, precedingRow + row + "\n42");
+
   const file = await IndexedLineFile.open(path);
-  assert.equal(file.lineCount, 51);
-  const value = JSON.parse(await file.readLine(37)) as { line: number; payload: string };
-  assert.equal(value.line, 37);
-  assert.equal(value.payload, payload);
+  assert.equal(file.lineCount, 3);
+  assert.equal(await file.readLine(3), "42");
+  assert.equal(await file.readLine(2), row);
 });
